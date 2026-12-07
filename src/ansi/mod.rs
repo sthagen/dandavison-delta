@@ -8,7 +8,7 @@ use itertools::Itertools;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use iterator::{AnsiElementIterator, Element};
+pub(crate) use iterator::{AnsiElementIterator, Element};
 
 pub const ANSI_CSI_CLEAR_TO_EOL: &str = "\x1b[0K";
 pub const ANSI_CSI_CLEAR_TO_BOL: &str = "\x1b[1K";
@@ -18,6 +18,16 @@ pub const ANSI_SGR_REVERSE: &str = "\x1b[7m";
 pub const ANSI_SGR_UNDERLINE: &str = "\x1b[4m";
 pub const OSC8_HYPERLINK_END: &str = "\x1b]8;;\x1b\\";
 
+/// If `osc_sequence` is an OSC 8 hyperlink sequence (`\x1b]8;params;uri...`), return its URI
+/// (empty string for a hyperlink close sequence).
+pub(crate) fn osc8_hyperlink_uri(osc_sequence: &str) -> Option<&str> {
+    let params_and_uri = osc_sequence
+        .strip_prefix("\x1b]8;")?
+        .trim_end_matches(['\x1b', '\x07']);
+    let (_, uri) = params_and_uri.split_once(';')?;
+    Some(uri)
+}
+
 pub fn strip_ansi_codes(s: &str) -> String {
     strip_ansi_codes_from_strings_iterator(ansi_strings_iterator(s))
 }
@@ -26,58 +36,6 @@ pub fn measure_text_width(s: &str) -> usize {
     ansi_strings_iterator(s).fold(0, |acc, (element, is_ansi)| {
         acc + if is_ansi { 0 } else { element.width() }
     })
-}
-
-fn truncate_str_impl<'a>(
-    s: &'a str,
-    display_width: usize,
-    tail: &str,
-    fill2w: Option<char>,
-) -> Cow<'a, str> {
-    let items = ansi_strings_iterator(s).collect::<Vec<(&str, bool)>>();
-    let width = strip_ansi_codes_from_strings_iterator(items.iter().copied()).width();
-    if width <= display_width {
-        return Cow::from(s);
-    }
-    let result_tail = if !tail.is_empty() {
-        truncate_str_impl(tail, display_width, "", fill2w).to_string()
-    } else {
-        String::new()
-    };
-    let mut used = measure_text_width(&result_tail);
-    let mut result = String::new();
-    for (t, is_ansi) in items {
-        if !is_ansi {
-            for g in t.graphemes(true) {
-                let width_of_grapheme = g.width();
-                if used + width_of_grapheme > display_width {
-                    // Handle case "2." mentioned in `truncate_str` docs and fill the
-                    // hole left by double-width (2w) truncation.
-                    if let Some(fillchar) = fill2w {
-                        if width_of_grapheme == 2 && used < display_width {
-                            result.push(fillchar);
-                        } else if width_of_grapheme > 2 {
-                            // Should not happen, this means either unicode_segmentation
-                            // graphemes are too wide, or the unicode_width is calculated wrong.
-                            // Fallback:
-                            debug_assert!(width_of_grapheme <= 2, "strange grapheme width");
-                            for _ in 0..display_width.saturating_sub(used) {
-                                result.push(fillchar);
-                            }
-                        }
-                    }
-                    break;
-                }
-                result.push_str(g);
-                used += width_of_grapheme;
-            }
-        } else {
-            result.push_str(t);
-        }
-    }
-
-    result.push_str(&result_tail);
-    Cow::from(result)
 }
 
 /// Truncate string such that `tail` is present as a suffix, preceded by as much of `s` as can be
@@ -94,15 +52,68 @@ fn truncate_str_impl<'a>(
 // 4. If tail was exhausted, then contribute graphemes and ANSI escape sequences from `s` until the
 //    display_width of the result would exceed `display_width`.
 pub fn truncate_str<'a>(s: &'a str, display_width: usize, tail: &str) -> Cow<'a, str> {
-    truncate_str_impl(s, display_width, tail, Some(' '))
+    let items = ansi_strings_iterator(s).collect::<Vec<(&str, bool)>>();
+    let width = strip_ansi_codes_from_strings_iterator(items.iter().copied()).width();
+    if width <= display_width {
+        return Cow::from(s);
+    }
+    let result_tail = if !tail.is_empty() {
+        truncate_str(tail, display_width, "").to_string()
+    } else {
+        String::new()
+    };
+    let mut used = measure_text_width(&result_tail);
+    let mut result = String::new();
+    for (t, is_ansi) in items {
+        if !is_ansi {
+            for g in t.graphemes(true) {
+                let width_of_grapheme = g.width();
+                if used + width_of_grapheme > display_width {
+                    // Handle case "2." mentioned in `truncate_str` docs and fill the
+                    // hole left by double-width (2w) truncation.
+                    if width_of_grapheme == 2 && used < display_width {
+                        result.push(' ');
+                    } else if width_of_grapheme > 2 {
+                        // Should not happen, this means either unicode_segmentation
+                        // graphemes are too wide, or the unicode_width is calculated wrong.
+                        // Fallback:
+                        debug_assert!(width_of_grapheme <= 2, "strange grapheme width");
+                        for _ in 0..display_width.saturating_sub(used) {
+                            result.push(' ');
+                        }
+                    }
+                    break;
+                }
+                result.push_str(g);
+                used += width_of_grapheme;
+            }
+        } else {
+            result.push_str(t);
+        }
+    }
+
+    result.push_str(&result_tail);
+    Cow::from(result)
 }
 
 /// Truncate string `s` so it fits into `display_width`, ignoring any ANSI escape sequences when
 /// calculating the width. If a double-width ("fullwidth") grapheme has to be cut, it is omitted and
 /// the resulting string is *shorter* than `display_width`. But this way the result is always a
 /// prefix of the input `s`.
-pub fn truncate_str_short(s: &str, display_width: usize) -> Cow<'_, str> {
-    truncate_str_impl(s, display_width, "", None)
+pub fn truncate_str_short(s: &str, display_width: usize) -> &str {
+    let mut used = 0;
+    for element in AnsiElementIterator::new(s) {
+        if let Element::Text(i, j) = element {
+            for (offset, g) in s[i..j].grapheme_indices(true) {
+                let width_of_grapheme = g.width();
+                if used + width_of_grapheme > display_width {
+                    return &s[..i + offset];
+                }
+                used += width_of_grapheme;
+            }
+        }
+    }
+    s
 }
 
 /// Split `s` into lines that are at most `display_width` wide, ignoring any ANSI escape sequences
@@ -154,13 +165,15 @@ pub fn wrap_str(s: &str, display_width: usize) -> Vec<String> {
             }
             Element::Osc(i, j) => {
                 let sequence = &s[i..j];
-                if let Some(params_and_uri) = sequence.strip_prefix("\x1b]8;") {
-                    let params_and_uri = params_and_uri.trim_end_matches(['\x1b', '\x07']);
-                    match params_and_uri.split_once(';') {
-                        Some((_, uri)) if !uri.is_empty() => {
-                            active_hyperlink = format!("\x1b]8;{params_and_uri}\x1b\\");
-                        }
-                        _ => active_hyperlink.clear(),
+                if let Some(uri) = osc8_hyperlink_uri(sequence) {
+                    if !uri.is_empty() {
+                        let params_and_uri = sequence
+                            .strip_prefix("\x1b]8;")
+                            .unwrap()
+                            .trim_end_matches(['\x1b', '\x07']);
+                        active_hyperlink = format!("\x1b]8;{params_and_uri}\x1b\\");
+                    } else {
+                        active_hyperlink.clear();
                     }
                 }
                 line.push_str(sequence);
@@ -432,6 +445,14 @@ mod tests {
         assert_eq!(truncate_str_short(double, 0), "");
         assert_eq!(truncate_str_short(double, 1), "");
         assert_eq!(truncate_str_short(double, 2), double);
+    }
+
+    #[test]
+    fn test_truncate_str_short_returns_prefix_when_ansi_sequence_follows_cut() {
+        assert_eq!(truncate_str_short("ab\x1b[K", 1), "a");
+        assert_eq!(truncate_str_short("a\x1b[31mbc\x1b[0m", 2), "a\x1b[31mb");
+        let s = format!("{}\x1b[K", "\u{FFFD}".repeat(3));
+        assert_eq!(truncate_str_short(&s, 2), "\u{FFFD}".repeat(2));
     }
 
     #[test]
